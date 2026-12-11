@@ -6,7 +6,7 @@
 
 A tamper-evident, redacted record of what an AI agent did.
 
-Give AgentReplay the events from an agent run (prompts, tool calls, answers). It redacts secrets in every string, then chains the events with SHA-256 so that editing, reordering, inserting or removing any event is detectable. It uses only the Python standard library and makes no network requests.
+Give AgentReplay the events from an agent run (prompts, tool calls, answers). It redacts secrets it can recognise (see Limits), then chains the events with SHA-256 so that editing, reordering, inserting or removing any event is detectable. It uses only the Python standard library and makes no network requests.
 
 ## Install
 
@@ -20,13 +20,16 @@ pip install git+https://github.com/seun-john/agentreplay.git
 
 ```bash
 agentreplay record events.json -o trace.json        # redact and chain
+agentreplay record session.jsonl -o trace.json      # one event per line (agent session logs)
+agentreplay record events.json -t "Ada Obi" -o trace.json   # also redact a confidential term
 agentreplay verify trace.json --root-hash <hash>    # check integrity
-agentreplay compare two-runs.json                   # compare two traces by content
+agentreplay compare a.json --other b.json           # compare two traces by content
+agentreplay compare two-runs.json                   # or both in one file
 ```
 
-`events.json` is `{"events": [{"type": "prompt", "text": "..."}, {"type": "tool_call", "tool": "read_file", "args": {"path": "a.txt"}}]}`. Each event must be an object; keys and structure are preserved.
+`events.json` is `{"events": [{"type": "prompt", "text": "..."}, {"type": "tool_call", "tool": "read_file", "args": {"path": "a.txt"}}]}`. Each event must be an object; keys and structure are preserved. A `.jsonl` file (one JSON object per line, the format Claude Code, Codex and many MCP clients write) is read with each non-blank line as one event.
 
-`record` writes the chained events and a `root_hash`. **Store that hash somewhere the trace's owner cannot edit**: a ticket, an email to yourself, a signed commit. `verify` then reports `PASS` or `TAMPERED` per event, and compares the final hash with the one you kept:
+`record` writes the chained events and a `root_hash`, and prints `root hash: ...` on stderr. **Store that hash somewhere the trace's owner cannot edit**: a ticket, an email to yourself, a signed commit. Only the hash you pass with `--root-hash` counts as an anchor: an `expected_root_hash` written inside the trace file is ignored, and the report says so, because a file cannot vouch for itself. `verify` then reports `PASS` or `TAMPERED` per event, and compares the final hash with the one you kept:
 
 | Finding | Meaning |
 | --- | --- |
@@ -35,7 +38,7 @@ agentreplay compare two-runs.json                   # compare two traces by cont
 | `UNANCHORED` | The chain is internally consistent but you gave no independent root hash. |
 | `NEEDS_REVIEW` | The trace is empty. |
 
-`compare` takes `{"events": [...], "other_events": [...]}` and lists the positions whose content differs. It compares content only, so two recordings of the same run made at different times match.
+`compare` takes two traces, either as `compare a.json --other b.json` or as one file `{"events": [...], "other_events": [...]}`. It lines the events up by content and reports which events were `changed`, `inserted` (in the second trace) and `removed` (from the first), so one added event shows as one insertion. `changed_indices` still lists the positions that differ position by position. It compares content only, so two recordings of the same run made at different times match.
 
 All commands take `-o report.json`, `--html report.html` and `--strict`. Exit codes: 0 completed, 1 `--strict` and something other than `PASS`, `RECORDED` or `MATCH` was reported (an unanchored verification counts), 2 unusable input, 3 `--min-coverage` was not met.
 
@@ -44,8 +47,9 @@ All commands take `-o report.json`, `--html report.html` and `--strict`. Exit co
 ## Limits
 
 - **Tamper-evident, not tamper-proof.** Anyone who can rewrite the whole file can rebuild a valid chain. Only an independently stored root hash catches that.
-- Redaction is pattern-based (emails, phone numbers, cards, national IDs, API keys, passwords, private keys). Names and free-text identifiers are not caught. Read a trace before you share it.
-- Only string values are redacted. Keys are left as they are.
+- Redaction is pattern-based. In text it catches emails, phone numbers, cards, national IDs, private keys, well-known token formats (OpenAI, GitHub, AWS, Slack, Google, Paystack and Stripe `sk_live_`/`pk_test_`, Flutterwave `FLWSECK-`, `Bearer` tokens) and labelled secrets such as `password: x` or `"api_key": "x"` inside a JSON string. Any value stored under a key that names a secret (`password`, `token`, `api_key`, `Authorization`, `cookie`, `client_secret`, `x-api-key` and similar) is replaced whole as `[SECRET_nnn]`, whatever it looks like. Names and free-text identifiers are not caught unless you pass them with `-t`. Read a trace before you share it.
+- The same value keeps the same placeholder across the whole trace, and different values get different ones. Placeholders already in the input (text redacted earlier, for example by PrivacyGate) are kept and new ones take the next free number.
+- Keys are left as they are.
 - AgentReplay records what you give it. It does not capture agent activity, re-run a model or track cost.
 
 ## Develop
