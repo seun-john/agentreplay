@@ -181,3 +181,148 @@ def test_cli_refuses_to_overwrite_its_input(tmp_path: Path) -> None:
     src.write_text(json.dumps({"events": EVENTS}), encoding="utf-8")
     assert main(["record", str(src), "-o", str(src)]) == 2
     assert json.loads(src.read_text(encoding="utf-8"))["events"] == EVENTS
+
+
+# --- Review fixes, December 2026 -------------------------------------------------------
+
+
+def test_secrets_under_secret_keys_are_redacted_whatever_their_shape() -> None:
+    events = [
+        {
+            "type": "tool_call",
+            "tool": "login",
+            "args": {"username": "john", "password": "hunter2", "api_key": "abc123def456"},
+        },
+        {
+            "type": "tool_call",
+            "tool": "http",
+            "args": {"headers": {"Authorization": "Bearer abcdefghijklmnopqrstuvwxyz123456"}},
+        },
+        {"type": "tool_call", "tool": "db", "args": {"client_secret": 12345678, "pin_hint": "x"}},
+        {"type": "tool_call", "tool": "web", "args": {"Set-Cookie": ["sid=abc", "uid=def"]}},
+    ]
+    text = json.dumps(record({"events": events})["events"])
+    for secret in ("hunter2", "abc123def456", "abcdefghijklmnopqrstuvwxyz", "12345678", "sid=abc"):
+        assert secret not in text
+    args = record({"events": events})["events"][0]["event"]["args"]
+    assert args["username"] == "john"
+    assert args["password"].startswith("[SECRET_")
+
+
+def test_keys_that_only_look_like_secret_keys_are_left_alone() -> None:
+    event = {"type": "llm", "args": {"max_tokens": 512, "token_count": 40, "secret_santa": "Ada"}}
+    assert record({"events": [event]})["events"][0]["event"] == event
+
+
+def test_bearer_paystack_and_flutterwave_tokens_are_redacted_in_text() -> None:
+    # Built at run time so that no key-shaped literal sits in the repository (GitHub push
+    # protection rightly blocks those, even fake ones).
+    tail = "abcdef1234567890abcdef12"
+    paystack, public = "sk_" + "live_" + tail, "pk_" + "test_" + tail
+    flutterwave = "FLW" + "SECK-" + tail + "-X"
+    events = [
+        {"type": "tool_call", "tool": "paystack", "args": {"key": paystack}},
+        {"type": "note", "text": f"public {public} used"},
+        {"type": "note", "text": f"flutterwave {flutterwave} here"},
+        {"type": "note", "text": "curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234'"},
+        {"type": "tool_call", "tool": "f", "arguments": '{"password":"hunter2","q":"a"}'},
+    ]
+    text = json.dumps(record({"events": events})["events"])
+    for secret in (tail, "abcdefghijklmnopqrstuvwxyz1234", "hunter2"):
+        assert secret not in text
+    assert text.count("[TOKEN_") == 4
+
+
+def test_a_root_hash_inside_the_trace_is_not_an_anchor() -> None:
+    forged = record({"events": [*EVENTS[:2], {"type": "answer", "text": "Different"}]})
+    data = {"events": forged["events"], "expected_root_hash": forged["root_hash"]}
+    result = verify(data)
+    assert statuses(result)[-1] == "UNANCHORED"
+    assert "expected_root_hash" in result["findings"][-1]["message"]
+    assert result["coverage"]["decided"] == 0
+    # With a real anchor from outside the file the forgery is caught.
+    original = chain()["root_hash"]
+    assert statuses(verify(data, original))[-1] == "TAMPERED"
+
+
+def test_one_placeholder_per_value_across_the_whole_trace() -> None:
+    events = [
+        {"type": "prompt", "text": "Email ada@example.com"},
+        {"type": "answer", "text": "Sent to bob@example.com"},
+        {"type": "answer", "text": "Copied ada@example.com"},
+    ]
+    got = [e["event"]["text"] for e in record({"events": events})["events"]]
+    assert got == ["Email [EMAIL_001]", "Sent to [EMAIL_002]", "Copied [EMAIL_001]"]
+
+
+def test_already_redacted_text_can_be_recorded() -> None:
+    events = [
+        {"text": "Redacted earlier: [EMAIL_001]; new: c@d.com"},
+        {"text": "and e@f.com, then c@d.com again"},
+    ]
+    got = [e["event"]["text"] for e in record({"events": events})["events"]]
+    assert got == [
+        "Redacted earlier: [EMAIL_001]; new: [EMAIL_002]",
+        "and [EMAIL_003], then [EMAIL_002] again",
+    ]
+
+
+def test_compare_aligns_events_and_names_insertions() -> None:
+    other = [EVENTS[0], {"type": "note", "text": "inserted"}, *EVENTS[1:]]
+    evidence = compare({"events": EVENTS, "other_events": other})["findings"][0]["evidence"]
+    assert (evidence["inserted"], evidence["removed"], evidence["changed"]) == ([1], [], [])
+    back = compare({"events": other, "other_events": EVENTS})["findings"][0]["evidence"]
+    assert (back["inserted"], back["removed"], back["changed"]) == ([], [1], [])
+    edited = [*EVENTS[:2], {"type": "answer", "text": "Changed"}]
+    ev = compare({"events": EVENTS, "other_events": edited})["findings"][0]["evidence"]
+    assert ev["changed"] == [{"first": 2, "second": 2}]
+
+
+def test_cli_compare_two_files_and_record_jsonl(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    jsonl = tmp_path / "session.jsonl"
+    jsonl.write_text("\n".join(json.dumps(e) for e in EVENTS) + "\n\n", encoding="utf-8")
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    assert main(["record", str(jsonl), "-o", str(first)]) == 0
+    assert "root hash:" in capsys.readouterr().err
+    assert len(json.loads(first.read_text(encoding="utf-8"))["events"]) == 3
+    second.write_text(json.dumps(record({"events": EVENTS})), encoding="utf-8")
+    out = tmp_path / "c.json"
+    assert main(["compare", str(first), "--other", str(second), "-o", str(out), "--strict"]) == 0
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{"a": 1}\n[1]\n', encoding="utf-8")
+    assert main(["record", str(bad), "-o", str(out)]) == 2
+
+
+def test_cli_record_confidential_terms(tmp_path: Path) -> None:
+    src = tmp_path / "events.json"
+    src.write_text(json.dumps({"events": [{"text": "Patient Ada Obi at UCH"}]}), "utf-8")
+    out = tmp_path / "t.json"
+    assert main(["record", str(src), "-t", "Ada Obi", "-o", str(out)]) == 0
+    text = json.loads(out.read_text(encoding="utf-8"))["events"][0]["event"]["text"]
+    assert text == "Patient [CONFIDENTIAL_001] at UCH"
+
+
+def test_long_dotted_text_is_redacted_in_linear_time() -> None:
+    import time
+
+    from agentreplay.redact import redact
+
+    for text in ("a." * 50_000, "a@" + "b." * 50_000):
+        start = time.perf_counter()
+        redact(text)
+        assert time.perf_counter() - start < 2
+
+
+def test_emails_still_found_after_punctuation() -> None:
+    from agentreplay.redact import redact
+
+    text = "mail <ada@example.com>, ..bob@example.org and x_y.z+1@mail.example.ng."
+    out, mapping = redact(text)
+    assert sorted(mapping.values()) == [
+        "ada@example.com",
+        "bob@example.org",
+        "x_y.z+1@mail.example.ng",
+    ]
+    assert out == "mail <[EMAIL_001]>, ..[EMAIL_002] and [EMAIL_003]."

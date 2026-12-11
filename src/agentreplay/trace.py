@@ -9,33 +9,77 @@ a signed commit) and pass it to `verify --root-hash`.
 
 from __future__ import annotations
 
+import difflib
+import re
+from collections.abc import Iterable
 from typing import Any
 
-from .core import InputError, coverage, digest, finding, report, require
-from .redact import redact
+from .core import InputError, canonical, coverage, digest, finding, report, require
+from .redact import PLACEHOLDER, Redactor
 
 GENESIS = "0" * 64
 
+# Keys whose value is a secret whatever it looks like: {"password": "hunter2"},
+# {"Authorization": "..."}, {"x-api-key": ...}. Hyphens and spaces count as underscores, and
+# a prefix such as "client_" or "x_" is allowed, so "max_tokens" or "secret_santa" do not match.
+SECRET_KEY = re.compile(
+    r"(?:.*_)?(?:password|passwd|pwd|passphrase|secret|token|api_?key|apikey|access_?key|"
+    r"authorization|cookies?|credentials?|private_?key|client_?secret|secret_?key)"
+)
 
-def _clean(value: Any) -> Any:
-    """Redact every string value, keeping the shape of the event."""
+
+def _secret_key(key: Any) -> bool:
+    return isinstance(key, str) and bool(
+        SECRET_KEY.fullmatch(re.sub(r"[\s-]+", "_", key.strip().lower()))
+    )
+
+
+def _strings(value: Any) -> Iterable[str]:
     if isinstance(value, str):
-        return redact(value)[0]
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+
+
+def _clean(value: Any, redactor: Redactor, secret: bool = False) -> Any:
+    """Redact every string value, keeping the shape of the event.
+
+    A value stored under a secret-looking key is replaced whole, whatever its shape, because
+    agents pass passwords and tokens as bare values ({"password": "hunter2"}) that no text
+    pattern can recognise.
+    """
+    if secret and value is not None and not isinstance(value, bool) and value != "":
+        if isinstance(value, str) and PLACEHOLDER.fullmatch(value):
+            return value
+        text = value if isinstance(value, str) else canonical(value)
+        return redactor.placeholder("SECRET", text)
+    if isinstance(value, str):
+        return redactor.text(value)
     if isinstance(value, list):
-        return [_clean(v) for v in value]
+        return [_clean(v, redactor) for v in value]
     if isinstance(value, dict):
-        return {k: _clean(v) for k, v in value.items()}
+        return {k: _clean(v, redactor, _secret_key(k)) for k, v in value.items()}
     return value
 
 
-def record(data: dict[str, Any]) -> dict[str, Any]:
+def record(data: dict[str, Any], terms: Iterable[str] = ()) -> dict[str, Any]:
     events = require(data, "events", list)
-    chain: list[dict[str, Any]] = []
-    previous = GENESIS
     for index, event in enumerate(events):
         if not isinstance(event, dict):
             raise InputError(f"Event {index} must be an object")
-        body = {"index": index, "previous": previous, "event": _clean(event)}
+    # One context for the whole trace: a value keeps one placeholder in every event, and
+    # placeholders already in the input (text redacted earlier) are never reused.
+    redactor = Redactor(terms)
+    for text in _strings(events):
+        redactor.reserve(text)
+    chain: list[dict[str, Any]] = []
+    previous = GENESIS
+    for index, event in enumerate(events):
+        body = {"index": index, "previous": previous, "event": _clean(event, redactor)}
         previous = digest(body)
         chain.append({**body, "hash": previous})
     return report(
@@ -78,7 +122,17 @@ def verify(data: dict[str, Any], root_hash: str | None = None) -> dict[str, Any]
             )
         )
         previous = event.get("hash", "") if isinstance(event, dict) else ""
-    anchor = root_hash or data.get("expected_root_hash")
+    # The anchor must come from outside the file. A hash written inside the trace only shows
+    # that the file agrees with itself, so it is ignored and the report says so.
+    anchor = root_hash
+    embedded = data.get("expected_root_hash")
+    ignored = (
+        " The expected_root_hash written inside the trace was ignored; only a root hash you "
+        "supply with --root-hash counts."
+        if embedded is not None
+        else ""
+    )
+    extra = {"ignored_expected_root_hash": embedded} if embedded is not None else {}
     if not events:
         out.append(finding("NEEDS_REVIEW", "The trace is empty."))
     elif anchor:
@@ -91,6 +145,7 @@ def verify(data: dict[str, Any], root_hash: str | None = None) -> dict[str, Any]
                 else "Final hash differs from the root hash you supplied; events were changed, "
                 "added or removed after it was recorded.",
                 root_hash=previous,
+                **extra,
             )
         )
     else:
@@ -98,8 +153,9 @@ def verify(data: dict[str, Any], root_hash: str | None = None) -> dict[str, Any]
             finding(
                 "UNANCHORED",
                 "No root hash from an independent source was supplied, so a rewritten whole "
-                "chain would not be detected.",
+                "chain would not be detected." + ignored,
                 root_hash=previous,
+                **extra,
             )
         )
     # Without a root hash from outside the file, an event that passes is only consistent with
@@ -138,17 +194,38 @@ def compare(data: dict[str, Any]) -> dict[str, Any]:
         return digest(event)
 
     a, b = [key(e) for e in first], [key(e) for e in second]
-    changed = [i for i in range(max(len(a), len(b))) if i >= len(a) or i >= len(b) or a[i] != b[i]]
+    # Position by position, kept for existing readers of the report.
+    changed_positions = [
+        i for i in range(max(len(a), len(b))) if i >= len(a) or i >= len(b) or a[i] != b[i]
+    ]
+    # Aligned by content, so one inserted event shows as one insertion, not as every later
+    # position changing.
+    changed: list[dict[str, int]] = []
+    inserted: list[int] = []
+    removed: list[int] = []
+    matcher = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        pairs = min(i2 - i1, j2 - j1)
+        changed.extend({"first": i1 + k, "second": j1 + k} for k in range(pairs))
+        removed.extend(range(i1 + pairs, i2))
+        inserted.extend(range(j1 + pairs, j2))
+    differs = bool(changed or inserted or removed)
     return report(
         "AgentReplay",
         coverage=coverage("events", max(len(a), len(b)), max(len(a), len(b))),
         findings=[
             finding(
-                "DIFFERENT" if changed else "MATCH",
-                f"{len(changed)} event position(s) differ."
-                if changed
+                "DIFFERENT" if differs else "MATCH",
+                f"{len(changed)} event(s) changed, {len(inserted)} inserted in the second "
+                f"trace, {len(removed)} removed from the first."
+                if differs
                 else "Event content is identical.",
-                changed_indices=changed,
+                changed=changed,
+                inserted=inserted,
+                removed=removed,
+                changed_indices=changed_positions,
                 first_length=len(a),
                 second_length=len(b),
             )
