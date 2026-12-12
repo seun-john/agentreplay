@@ -326,3 +326,19 @@ def test_emails_still_found_after_punctuation() -> None:
         "x_y.z+1@mail.example.ng",
     ]
     assert out == "mail <[EMAIL_001]>, ..[EMAIL_002] and [EMAIL_003]."
+
+
+# --- Security pass, December 2026 ------------------------------------------------------
+
+
+def test_personal_data_used_as_an_object_key_is_redacted() -> None:
+    # Agents often key results by the thing they looked up: {"ada@example.com": {...}}.
+    events = [
+        {"type": "tool_result", "rows": {"ada@example.com": {"status": "sent"}}},
+        {"type": "note", "text": "Wrote to ada@example.com"},
+    ]
+    out = record({"events": events})["events"]
+    text = json.dumps(out)
+    assert "ada@example.com" not in text
+    assert list(out[0]["event"]["rows"]) == ["[EMAIL_001]"]
+    assert out[1]["event"]["text"] == "Wrote to [EMAIL_001]"

@@ -41,7 +41,8 @@ def _strings(value: Any) -> Iterable[str]:
         for item in value:
             yield from _strings(item)
     elif isinstance(value, dict):
-        for item in value.values():
+        for key, item in value.items():
+            yield from _strings(key)
             yield from _strings(item)
 
 
@@ -62,7 +63,12 @@ def _clean(value: Any, redactor: Redactor, secret: bool = False) -> Any:
     if isinstance(value, list):
         return [_clean(v, redactor) for v in value]
     if isinstance(value, dict):
-        return {k: _clean(v, redactor, _secret_key(k)) for k, v in value.items()}
+        # Keys are redacted too: agents key results by what they looked up, such as an
+        # email address. The secret-key test reads the original key.
+        return {
+            (redactor.text(k) if isinstance(k, str) else k): _clean(v, redactor, _secret_key(k))
+            for k, v in value.items()
+        }
     return value
 
 
