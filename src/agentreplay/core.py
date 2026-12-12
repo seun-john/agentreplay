@@ -45,17 +45,36 @@ def file_digest(path: Path) -> str:
 
 
 def load(path: str | Path) -> Any:
-    """Read a UTF-8 JSON file, rejecting NaN and Infinity."""
+    """Read a UTF-8 JSON file, rejecting NaN and Infinity.
+
+    A `.jsonl` file (one JSON object per line, as agent session logs are written) is read
+    as `{"events": [...]}` with one event per non-blank line.
+    """
 
     def reject(value: str) -> Any:
         raise InputError(f"Non-finite JSON number: {value}")
 
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"), parse_constant=reject)
-    except json.JSONDecodeError as exc:
-        raise InputError(f"{path}: invalid JSON ({exc})") from exc
+        text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise InputError(f"Cannot read {path}: {exc}") from exc
+    if str(path).lower().endswith(".jsonl"):
+        events = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line, parse_constant=reject)
+            except json.JSONDecodeError as exc:
+                raise InputError(f"{path}: line {number} is not valid JSON ({exc})") from exc
+            if not isinstance(event, dict):
+                raise InputError(f"{path}: line {number} must be a JSON object")
+            events.append(event)
+        return {"events": events}
+    try:
+        return json.loads(text, parse_constant=reject)
+    except json.JSONDecodeError as exc:
+        raise InputError(f"{path}: invalid JSON ({exc})") from exc
 
 
 def require(data: Any, key: str, kind: type | tuple[type, ...]) -> Any:
